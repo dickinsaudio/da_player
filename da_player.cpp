@@ -11,6 +11,8 @@
 #include <math.h>
 
 #include <daes67.hpp>
+#include <RtMidi.h>
+
 
 using namespace DAES67;
 
@@ -46,23 +48,24 @@ wav_t* wav_load (char* file)
 {
 	wav_t *p;
 	FILE *f;
+	int ret;
 	f = fopen(file,"rb");
 	if (f==nullptr) return nullptr;
-	uint16_t format;    fseek(f, 20, SEEK_SET); fread(&format, 2, 1, f);			if (format!=1) return 0;
-	uint16_t channels;  fseek(f, 22, SEEK_SET); fread(&channels, 2, 1, f);		if (channels<1 || channels>64) return 0;
-	uint16_t rate;      fseek(f, 24, SEEK_SET); fread(&rate, 2, 1, f);			
+	uint16_t format;    fseek(f, 20, SEEK_SET); ret=fread(&format, 2, 1, f);			if (format!=1) return 0;
+	uint16_t channels;  fseek(f, 22, SEEK_SET); ret=fread(&channels, 2, 1, f);		if (channels<1 || channels>64) return 0;
+	uint16_t rate;      fseek(f, 24, SEEK_SET); ret=fread(&rate, 2, 1, f);			
 	char chunk[5]; chunk[4]='\0';
 	int32_t size;
-	fseek(f,12,SEEK_SET);
-	fread(&chunk,4,1,f);
+	ret=fseek(f,12,SEEK_SET);
+	ret=fread(&chunk,4,1,f);
 	while(!feof(f) && strcmp(chunk,"data")!=0)
 	{
-		fread(&size,4,1,f);
-		fseek(f,size,SEEK_CUR);
-		fread(&chunk,4,1,f);
+		ret=fread(&size,4,1,f);
+		ret=fseek(f,size,SEEK_CUR);
+		ret=fread(&chunk,4,1,f);
 	}
 	if (strcmp(chunk,"data")!=0) return nullptr;
-	fread(&size,4,1,f);
+	ret=fread(&size,4,1,f);
 
 	p = (wav_t*)calloc(1,sizeof(wav_t));
 	p->channels = channels;
@@ -70,7 +73,7 @@ wav_t* wav_load (char* file)
 	p->rate     = rate;
 
 	p->data = (int16_t *)calloc(1,size);
-	fread(p->data,size,1,f);
+	ret=fread(p->data,size,1,f);
 
 	return p;
 }
@@ -87,7 +90,7 @@ void            wav_destroy (wav_t* p)	{ if (p!=nullptr) { if (p->data != nullpt
 char sEmpty[1] = "";
 char *sFile=sEmpty;
 int nLoops = -1;
-int ndB  = -20;
+float fVol = 0.1;
 
 void output()
 {
@@ -114,9 +117,12 @@ void output()
 
 		unsigned int nTxHead = (unsigned int) (((nPeriod+2)*out.period()) % out.samples());	
 
+		float gain = fVol * 256 * 256;
+
 		for (int n=0; n<out.period(); n++)
 		{
-			for (int c=0; c<nTx; c++)	*((int32_t *)out.TX(c)+nTxHead) = 256*256*wav_get(wav,nSample,c);
+			// Note a wrap here
+			for (int c=0; c<nTx; c++)	*((int32_t *)out.TX(c)+nTxHead) = gain*wav_get(wav,nSample,c);
 			nTxHead = (nTxHead+1)%out.samples();
 			nSample++;
 			if (nSample >= wav_length(wav)) { nSample=0; if (nLoops>0) nLoops--; if (nLoops==0) break; };
@@ -126,8 +132,121 @@ void output()
 	wav_destroy(wav);
 }
 
+void control()
+{
+	printf("Starting MIDI Control Thread\n");
+	
+	RtMidiIn  midiin(RtMidi::Api::LINUX_ALSA);
+  	RtMidiOut midiout;
+	std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+
+	int button = -1;
+
+	while(g_running)
+	{
+		int nPorts = midiin.getPortCount();
+		printf("Scanning MIDI Ports - found %d\n",nPorts);
+		for ( unsigned int i=0; i<midiin.getPortCount(); i++ ) 
+		{
+			Debug("Detected MIDI Input device %s",midiin.getPortName(i).c_str());
+			if (midiin.getPortName(i).find("RME ARC") == 0)
+			{
+				midiin.openPort(i);
+				midiin.ignoreTypes(true, true, true);
+				Debug("Opened MIDI Input device %s",midiin.getPortName(i).c_str());
+				break;
+			}
+		}
+
+		for ( unsigned int i=0; i<midiout.getPortCount(); i++ ) 
+		{
+			Debug("Detected MIDI Output device %s",midiout.getPortName(i).c_str());
+			if (midiout.getPortName(i).find("RME ARC") == 0)
+			{
+				midiout.openPort(i);
+				Debug("Opened MIDI Output device %s",midiout.getPortName(i).c_str());
+				break;
+			}
+		}
+
+		if (!midiin.isPortOpen())
+		{
+			Debug("No ARC RME Detected - Waiting to scan ports again");
+			while (g_running && (midiin.getPortCount() == nPorts))
+			{
+				for (int n=0; n<100 && g_running; n++)
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			}
+			continue;
+		}
+
+		std::vector<unsigned char> message;		// Turn all off
+		message.resize(3);
+		message[0] = 0x90;
+		message[2] = 0x00;
+		for (int b=0x36; b<0x45; b++)
+		{
+			message[1] = b;
+			midiout.sendMessage(&message);
+		}
+
+		// Turn any on if needed
+		//	message[2] = 0x7F;
+		//	message[1] = 0x36 + Row1; midiout.sendMessage(&message);
+		//	message[1] = 0x3A + Row2; midiout.sendMessage(&message);
+
+		while (g_running)
+		{
+			std::vector<unsigned char> message;
+		 	midiin.getMessage(&message);
+			if (message.size()>0)
+			{	
+				printf("Got message   Length %2d   %02x %02x %02x %02x %02x\n",(int)message.size(),message[0],message[1],message[2],message[3],message[4]);
+
+				if (message[0]==0x90 && message[2]==0x7F)
+				{
+					int new_button = message[1] - 0x36;
+
+					if (new_button>=0 && new_button<12)
+					{
+						message[1] = 0x36 + button;
+						message[2] = 0x00;
+						midiout.sendMessage(&message);
+						message[1] = 0x36 + new_button;
+						message[2] = 0x7F;
+						midiout.sendMessage(&message);
+						button = new_button;
+					}
+				}
+
+				if (message[0]==0xB0 && message[1]==0x10)
+				{
+					if (message[2] & 0x40) fVol /= 1.0798F;		// 20dB a rotation
+					else                   fVol *= 1.0798F;	    
+					if (fVol>1.0)   fVol = 1.0;
+					if (fVol<0.01)  fVol = 0.01;
+				}
+			}	
+			else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			
+			static int probe=0;
+			if  ((probe++ % 5000 == 0) && midiin.getPortCount() != nPorts)
+			{
+				Debug("Change in MIDI devices - rescan");
+				break;
+			}
+		}
+		midiin.closePort();
+		midiout.closePort();
+	}
+}
+
 int main(int argc, char * argv[])
 {
+	LogMask(LOG_UPTO(LOG_DEBUG));
+	LogConsole(LOG_UPTO(LOG_DEBUG));
+	int ndB = -20;
+
 	printf("DA Player - DAES67 Dante AES67 Player\n");
 	// PARSE COMMAND LINE OPTIONS
 	while (argc>1)
@@ -142,18 +261,22 @@ int main(int argc, char * argv[])
 							"    gain_db Gain to apply in dB     -inf to +20   default -20\n"); exit(0);
 		}
 		else { sFile=argv[0]; break; };
-		if (ndB>20) ndB = 20;
-
 	}
+
+	if (ndB>10) ndB = 10;
+	fVol = powf(10.0F,ndB/20.0F);
+	printf("Setting gain to %5.3f for %d dB\n",fVol,ndB);
 
 	signal(SIGINT, sig_handler);
-	std::thread *pthread = new std::thread(output);
-	pthread->join();
-
+	std::thread *output_thread =  new std::thread(output);
+	std::thread *control_thread = new std::thread(control);
+	
 	while(g_running)
 	{
-		usleep(200000);
+		usleep(20000);
 	}
 	usleep(50000);
+	output_thread->join();
+	control_thread->join();
 	return 0;
 }
