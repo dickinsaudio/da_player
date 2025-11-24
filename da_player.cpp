@@ -89,8 +89,15 @@ void            wav_destroy (wav_t* p)	{ if (p!=nullptr) { if (p->data != nullpt
 
 char sEmpty[1] = "";
 char *sFile=sEmpty;
-int nLoops = -1;
 float fVol = 0.1;
+wav_t *wavs[12] = { nullptr };
+int nWavs = 0;
+int current_wav = -1;
+int next_wav    = -1;
+int fade_out    = 0;
+float fFade;
+
+
 
 void output()
 {
@@ -101,10 +108,6 @@ void output()
 	param.sched_priority = sched_get_priority_max(SCHED_FIFO)-60;
     int ret = pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
 
-	wav_t *wav = wav_load(sFile);
-	if (wav==nullptr) { g_running = false; return; };
-
-	int 	 nTx 	 = std::min(wav_channels(wav),(int)out.tx());
 	uint64_t nPeriod = 0;
 	int      nSample = 0;
 	
@@ -115,21 +118,25 @@ void output()
 		int64_t nPeriod = out.wait(20);	
 		if (nPeriod==0) { Warning("RESETTING IN OUTPUT LOOP"); out.clear(); continue; };
 
+		if (next_wav>=0 && fade_out==0) { current_wav = next_wav; next_wav=-1; nSample=0; fFade = 1.0F; };
+		if (next_wav>=0 && fade_out>0)  { fade_out--; fFade = fFade * 0.99F; };
+
+		if (current_wav<0) continue;
 		unsigned int nTxHead = (unsigned int) (((nPeriod+2)*out.period()) % out.samples());	
 
-		float gain = fVol * 256 * 256;
+		float gain = fVol * 256 * 256 * fFade;
+		int nTx = std::min(out.tx(), wav_channels(wavs[current_wav]));
 
 		for (int n=0; n<out.period(); n++)
 		{
 			// Note a wrap here
-			for (int c=0; c<nTx; c++)	*((int32_t *)out.TX(c)+nTxHead) = gain*wav_get(wav,nSample,c);
+			for (int c=0; c<nTx; c++)	*((int32_t *)out.TX(c)+nTxHead) = gain*wav_get(wavs[current_wav],nSample,c);
 			nTxHead = (nTxHead+1)%out.samples();
 			nSample++;
-			if (nSample >= wav_length(wav)) { nSample=0; if (nLoops>0) nLoops--; if (nLoops==0) break; };
+			if (nSample >= wav_length(wavs[current_wav])) { nSample=0; current_wav=-1; };
 		}
     }
 	g_running = false;
-	wav_destroy(wav);
 }
 
 void control()
@@ -140,7 +147,7 @@ void control()
   	RtMidiOut midiout;
 	std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 
-	int button = -1;
+	int button = 0;
 
 	while(g_running)
 	{
@@ -201,14 +208,16 @@ void control()
 		 	midiin.getMessage(&message);
 			if (message.size()>0)
 			{	
-				printf("Got message   Length %2d   %02x %02x %02x %02x %02x\n",(int)message.size(),message[0],message[1],message[2],message[3],message[4]);
+				// printf("Got message   Length %2d   %02x %02x %02x %02x %02x\n",(int)message.size(),message[0],message[1],message[2],message[3],message[4]);
 
 				if (message[0]==0x90 && message[2]==0x7F)
 				{
 					int new_button = message[1] - 0x36;
-
-					if (new_button>=0 && new_button<12)
+					if (new_button>=0 && new_button < nWavs)
 					{
+						next_wav = new_button;
+						fade_out = 1000;		// Fade out over 1000 blocks
+
 						message[1] = 0x36 + button;
 						message[2] = 0x00;
 						midiout.sendMessage(&message);
@@ -254,13 +263,18 @@ int main(int argc, char * argv[])
 		argv++; argc--;		// Skip executable
 		if (*argv[0]=='-') switch (tolower(argv[0][1]))
 		{
-			case 'n' : argv++; argc--; if (!argc) break; sscanf(argv[0],"%d",&nLoops); break;  	
 			case 'g' : argv++; argc--; if (!argc) break; sscanf(argv[0],"%d",&ndB); break;  	
-			default: printf("Argument Error : Usage  \ndepplayer  [ -n loops | -g gain_dB  ] file.wav\n"
-			                "    loops   Number of loops to play -1 or 1 .. N  default -1 (continuous)\n"
+			default: printf("Argument Error : Usage  \ndepplayer  [ -g gain_dB  ] file.wav\n"
 							"    gain_db Gain to apply in dB     -inf to +20   default -20\n"); exit(0);
 		}
-		else { sFile=argv[0]; break; };
+		else 
+		{ 
+			if (nWavs>=sizeof(wavs)/sizeof(wavs[0])) continue;
+			printf("Loading WAV File %s\n",argv[0]);
+			wav_t *wav = wav_load(argv[0]);
+			if (wav==nullptr) continue;
+			wavs[nWavs++] = wav;
+		}
 	}
 
 	if (ndB>10) ndB = 10;
@@ -275,6 +289,9 @@ int main(int argc, char * argv[])
 	{
 		usleep(20000);
 	}
+	
+	for (int i=0; i<nWavs; i++) wav_destroy(wavs[i]);
+	
 	usleep(50000);
 	output_thread->join();
 	control_thread->join();
