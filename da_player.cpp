@@ -130,7 +130,13 @@ void output()
 		for (int n=0; n<out.period(); n++)
 		{
 			// Note a wrap here
-			for (int c=0; c<nTx; c++)	*((int32_t *)out.TX(c)+nTxHead) = gain*wav_get(wavs[current_wav],nSample,c);
+			for (int c=0; c<nTx; c++)
+			{
+				float x = gain*wav_get(wavs[current_wav],nSample,c);
+				if (x >  0x7FFF0000) x = 0x7FFF0000;
+				if (x < -0x7FFF0000) x = -0x7FFF0000;
+				*((int32_t *)out.TX(c)+nTxHead) = x;
+			}
 			nTxHead = (nTxHead+1)%out.samples();
 			nSample++;
 			if (nSample >= wav_length(wavs[current_wav])) { nSample=0; current_wav=-1; };
@@ -232,8 +238,8 @@ void control()
 				{
 					if (message[2] & 0x40) fVol /= 1.0798F;		// 20dB a rotation
 					else                   fVol *= 1.0798F;	    
-					if (fVol>1.0)   fVol = 1.0;
-					if (fVol<0.01)  fVol = 0.01;
+					if (fVol>4.0)   fVol = 4.0;
+					if (fVol<0.001)  fVol = 0.001;
 				}
 			}	
 			else std::this_thread::sleep_for(std::chrono::milliseconds(1));
