@@ -97,7 +97,7 @@ int next_wav    = -1;
 int fade_out    = 0;
 float fFade;
 
-
+float Audio[1024];		// Temporary buffer
 
 void output()
 {
@@ -121,23 +121,89 @@ void output()
 		if (next_wav>=0 && fade_out==0) { current_wav = next_wav; next_wav=-1; nSample=0; fFade = 1.0F; };
 		if (next_wav>=0 && fade_out>0)  { fade_out--; fFade = fFade * 0.99F; };
 
-		if (current_wav<0) continue;
-		unsigned int nTxHead = (unsigned int) (((nPeriod+2)*out.period()) % out.samples());	
+		if (current_wav<0) fFade = 0;
+		unsigned int nTxHead = (unsigned int) (((nPeriod+2)*out.period()) % out.samples());		// Conservative write ahead
+		unsigned int nRxHead = (unsigned int) (((nPeriod-2)*out.period()) % out.samples());		// Conservative read behind
 
-		float gain = fVol * 256 * 256 * fFade;
-		int nTx = std::min(out.tx(), wav_channels(wavs[current_wav]));
+		float wav_gain = fVol * 256 * 256 * fFade;
+		float dante_gain = fVol;
+		int nWav = wav_channels(wavs[current_wav]);
+		int nTx  = std::min(out.tx(), 16);
 
 		for (int n=0; n<out.period(); n++)
 		{
-			// Note a wrap here
 			for (int c=0; c<nTx; c++)
 			{
-				float x = gain*wav_get(wavs[current_wav],nSample,c);
+				float x = 0;
+				
+				if (c<nWav && current_wav>=0) x += wav_gain*wav_get(wavs[current_wav],nSample,c);
+
+				x += dante_gain * out.RX(c)[nRxHead];		// Pass through
+
+#define			ATMOS_L        (16 +  0)
+#define			ATMOS_R        (16 +  1)
+#define			ATMOS_C        (16 +  2)
+#define			ATMOS_LFE      (16 +  3)
+#define			ATMOS_LS       (16 +  4)
+#define			ATMOS_RS       (16 +  5)
+#define 		ATMOS_LB       (16 +  6)
+#define 		ATMOS_RB       (16 +  7)
+#define 		ATMOS_LW       (16 +  8)
+#define 		ATMOS_RW       (16 +  9)
+#define         ATMOS_LTF	   (16 + 10)
+#define         ATMOS_RTF	   (16 + 11)
+#define 	    ATMOS_LTS	   (16 + 12)
+#define 		ATMOS_RTS	   (16 + 13)
+#define         ATMOS_LTB      (16 + 14)
+#define         ATMOS_RTB	   (16 + 15)
+
+#define 	    CES_L          (0)
+#define 	    CES_LTOP       (1)
+#define 	    CES_R          (2)
+#define 	    CES_RTOP       (3)
+#define         CES_LS 	       (4)
+#define         CES_LSTOP      (5)
+#define         CES_RS         (6)
+#define         CES_RSTOP      (7)
+#define         CES_LREAR      (8)
+#define         CES_RREAR      (9)
+#define         CES_LFE        (10)
+
+
+				// LEFT LOWER SPEAKER
+				if (c==CES_L)     x+= dante_gain          * out.RX(ATMOS_L)[nRxHead];		
+				if (c==CES_L)     x+= dante_gain * 0.7071 * out.RX(ATMOS_C)[nRxHead];		
+				if (c==CES_L)     x+= dante_gain          * out.RX(ATMOS_LW)[nRxHead];		
+				
+				if (c==CES_LTOP)  x+= dante_gain          * out.RX(ATMOS_LTF)[nRxHead];		
+
+				if (c==CES_R)     x+= dante_gain          * out.RX(ATMOS_R)[nRxHead];		
+				if (c==CES_R)     x+= dante_gain * 0.7071 * out.RX(ATMOS_C)[nRxHead];		
+				if (c==CES_R)     x+= dante_gain          * out.RX(ATMOS_RW)[nRxHead];		
+
+				if (c==CES_RTOP)  x+= dante_gain          * out.RX(ATMOS_RTF)[nRxHead];		
+
+				if (c==CES_LS)    x+= dante_gain          * out.RX(ATMOS_LS)[nRxHead];		
+				if (c==CES_RS)    x+= dante_gain          * out.RX(ATMOS_RS)[nRxHead];
+
+				if (c==CES_LSTOP) x+= dante_gain          * out.RX(ATMOS_LTS)[nRxHead];		
+				if (c==CES_RSTOP) x+= dante_gain          * out.RX(ATMOS_RTS)[nRxHead];
+
+				if (c==CES_LREAR) x+= dante_gain          * out.RX(ATMOS_LB)[nRxHead];
+				if (c==CES_LREAR) x+= dante_gain          * out.RX(ATMOS_LTB)[nRxHead];
+				
+				if (c==CES_RREAR) x+= dante_gain          * out.RX(ATMOS_RB)[nRxHead];
+				if (c==CES_RREAR) x+= dante_gain          * out.RX(ATMOS_RTB)[nRxHead];
+
+				if (c==CES_LFE)   x+= dante_gain          * out.RX(ATMOS_LFE)[nRxHead];
+				
+
 				if (x >  0x7FFF0000) x = 0x7FFF0000;
 				if (x < -0x7FFF0000) x = -0x7FFF0000;
 				*((int32_t *)out.TX(c)+nTxHead) = x;
 			}
 			nTxHead = (nTxHead+1)%out.samples();
+			nRxHead = (nRxHead+1)%out.samples();
 			nSample++;
 			if (nSample >= wav_length(wavs[current_wav])) { nSample=0; current_wav=-1; };
 		}
